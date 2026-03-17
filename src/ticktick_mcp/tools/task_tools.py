@@ -218,6 +218,18 @@ async def ticktick_create_task(
             sortOrder=sortOrder,
             items=items
         )
+        # Ensure fields not handled by builder are included
+        tz = timeZone or get_localzone().key
+        if start_dt and 'startDate' not in task_dict:
+            task_dict['startDate'] = convert_date_to_tick_tick_format(start_dt, tz)
+        if due_dt and 'dueDate' not in task_dict:
+            task_dict['dueDate'] = convert_date_to_tick_tick_format(due_dt, tz)
+        if reminders and 'reminders' not in task_dict:
+            task_dict['reminders'] = reminders
+        if priority is not None and 'priority' not in task_dict:
+            task_dict['priority'] = priority
+        if timeZone and 'timeZone' not in task_dict:
+            task_dict['timeZone'] = timeZone
         created_task = client.task.create(task_dict)
         logging.info(f"Successfully created task: {created_task.get('id')}")
         return format_response(created_task)
