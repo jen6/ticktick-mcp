@@ -304,15 +304,37 @@ async def update_task(
           }
         - For updating subtasks, you must include the entire items array with all subtasks
     """
+    # Fields the TickTick update API accepts (from builder + standard task fields)
+    UPDATABLE_FIELDS = {
+        'id', 'projectId', 'title', 'content', 'desc',
+        'startDate', 'dueDate', 'timeZone', 'isAllDay', 'allDay',
+        'reminders', 'repeat', 'repeatFlag', 'priority', 'sortOrder',
+        'items', 'status', 'tags',
+    }
+
     task_id = task_object.id
     logging.info(f"Attempting to update task ID: {task_id}")
 
     try:
         client = TickTickClientSingleton.get_client()
-        task_obj = client.get_by_id(task_id)
-        task_obj.update(task_object)
+        existing_task = client.get_by_id(task_id)
 
-        updated_task = client.task.update(task_object.model_dump(mode='json'))
+        # Only merge fields that were explicitly provided (not defaults)
+        update_fields = task_object.model_dump(mode='json', exclude_unset=True)
+        existing_task.update(update_fields)
+
+        # Filter to only API-accepted fields (API returns extra read-only fields
+        # like creator, deleted, kind, isFloating that cause 500 if sent back)
+        filtered_task = {k: v for k, v in existing_task.items() if k in UPDATABLE_FIELDS}
+
+        # Normalize reminders: API returns objects [{id, trigger}] but expects strings ["TRIGGER:..."]
+        if 'reminders' in filtered_task and filtered_task['reminders']:
+            filtered_task['reminders'] = [
+                r['trigger'] if isinstance(r, dict) else r
+                for r in filtered_task['reminders']
+            ]
+
+        updated_task = client.task.update(filtered_task)
         logging.info(f"Successfully updated task ID: {task_id}")
         return format_response(updated_task)
     except Exception as e:
