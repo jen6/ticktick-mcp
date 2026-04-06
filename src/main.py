@@ -21,6 +21,7 @@ logging.info("Registering MCP tools...")
 from ticktick_mcp.tools import task_tools
 from ticktick_mcp.tools import filter_tools
 from ticktick_mcp.tools import conversion_tools
+from ticktick_mcp.tools import completion_tools
 logging.info("Tool registration complete.")
 
 # --- Main Execution Logic --- #
