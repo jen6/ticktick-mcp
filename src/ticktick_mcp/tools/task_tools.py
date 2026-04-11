@@ -220,6 +220,14 @@ async def ticktick_create_task(
         )
         created_task = client.task.create(task_dict)
         logging.info(f"Successfully created task: {created_task.get('id')}")
+
+        # Warn when a task is created without a due date
+        if not dueDate and isinstance(created_task, dict):
+            created_task.setdefault("_verification_warnings", []).append(
+                "No dueDate set. The task will not trigger TickTick reminders. "
+                "Set a dueDate unless this task is intentionally blocked on another task."
+            )
+
         return format_response(created_task)
     except Exception as e:
         logging.error(f"Failed to create task '{title}': {e}", exc_info=True)
