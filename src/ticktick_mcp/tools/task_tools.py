@@ -1,5 +1,6 @@
 import datetime
 import logging
+import zoneinfo
 from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, GetCoreSchemaHandler, field_serializer, model_validator
 from ticktick.helpers.time_methods import convert_date_to_tick_tick_format
@@ -17,6 +18,55 @@ TaskId = str
 ProjectId = str
 # TaskObject = Dict[str, Any] # Removed old type alias
 ListOfTaskIds = List[TaskId]
+
+
+_ENGLISH_DAY_NAMES = [
+    "Monday", "Tuesday", "Wednesday", "Thursday",
+    "Friday", "Saturday", "Sunday",
+]
+
+
+def _validate_day_of_week(date_value, expected_day: str, field_name: str, time_zone: str = None) -> None:
+    """Raise ToolLogicError if the date's day-of-week doesn't match expected_day.
+
+    *expected_day* must be an English day name (Monday-Sunday, case-insensitive).
+    Resolves the day-of-week in *time_zone* when provided so that
+    late-night UTC dates are evaluated in the user's local day.
+    The error message always states which timezone was used.
+    """
+    if isinstance(date_value, str):
+        dt = datetime.datetime.fromisoformat(date_value)
+    elif isinstance(date_value, datetime.datetime):
+        dt = date_value
+    else:
+        return
+
+    # Validate the expected day name is a recognised English day
+    expected_lower = expected_day.strip().lower()
+    matched = next((d for d in _ENGLISH_DAY_NAMES if d.lower() == expected_lower), None)
+    if matched is None:
+        raise ToolLogicError(
+            f"Invalid expectedDayOfWeek: '{expected_day}'. "
+            f"Use an English day name: {', '.join(_ENGLISH_DAY_NAMES)}."
+        )
+
+    tz_used = None
+    if time_zone:
+        try:
+            tz = zoneinfo.ZoneInfo(time_zone)
+            dt = dt.astimezone(tz)
+            tz_used = time_zone
+        except (KeyError, ValueError):
+            pass
+
+    actual_day = _ENGLISH_DAY_NAMES[dt.weekday()]
+    if actual_day.lower() != expected_lower:
+        tz_label = f" in {tz_used}" if tz_used else ""
+        raise ToolLogicError(
+            f"Day-of-week mismatch on {field_name}: "
+            f"{date_value} is {actual_day}{tz_label}, not {matched}. "
+            f"Fix the date or the expectedDayOfWeek parameter."
+        )
 
 # Pydantic Models based on user schema and common TickTick fields
 class SubtaskItem(BaseModel):
@@ -54,6 +104,14 @@ class TaskObject(BaseModel):
     priority: Optional[int] = 0 # 0: None, 1: Low, 3: Medium, 5: High
     sortOrder: Optional[int] = None
     items: Optional[List[SubtaskItem]] = None
+
+    # --- Validation-only fields (never sent to TickTick) ---
+    expectedDayOfWeek: Optional[str] = Field(
+        None, exclude=True,
+        description="Required when dueDate is set. Day of the week the dueDate "
+                    "falls on (e.g., 'Monday'). Validated locally; never sent to "
+                    "TickTick. Prevents date/day-name mismatches."
+    )
 
     # --- Common Fields from TickTick API ---
     id: Optional[str] = None # Task ID, usually present in responses/updates
@@ -103,6 +161,7 @@ async def ticktick_create_task(
     allDay: Optional[bool] = None,
     startDate: Optional[str] = None,  # Expects ISO format string or datetime
     dueDate: Optional[str] = None,    # Expects ISO format string or datetime
+    expectedDayOfWeek: Optional[str] = None,
     timeZone: Optional[str] = None,
     reminders: Optional[List[str]] = None,
     repeat: Optional[str] = None,
@@ -123,6 +182,10 @@ async def ticktick_create_task(
                                   Use ticktick_convert_datetime_to_ticktick_format if needed.
         dueDate (str, optional): Due date/time in ISO 8601 format. If date only ('2024-07-26'), defaults to end of day.
                                 Use ticktick_convert_datetime_to_ticktick_format if needed.
+        expectedDayOfWeek (str): Required when dueDate is set. The day of the week the dueDate
+                                falls on (e.g., "Monday", "Tuesday"). Validated against the actual
+                                date in the task's timeZone. Returns an error on mismatch. Not sent
+                                to TickTick - validation only.
         timeZone (str, optional): IANA timezone name (e.g., 'Asia/Seoul'). Defaults to client's timezone if not specified.
         reminders (List[str], optional): List of reminder triggers in RFC 5545 format.
                                         Common values: ["TRIGGER:PT0S"] (on time), ["TRIGGER:-PT30M"] (30 min before).
@@ -201,6 +264,19 @@ async def ticktick_create_task(
             due_dt = datetime.datetime.fromisoformat(dueDate) if dueDate else None
         except ValueError as e:
              return format_response({"error": f"Invalid date format for startDate or dueDate: {e}. Use ISO format."})
+
+        # Day-of-week validation: required when dueDate is set
+        if dueDate and not expectedDayOfWeek:
+            return format_response({
+                "error": "expectedDayOfWeek is required when dueDate is set. "
+                         "Pass the expected day name (e.g., 'Monday') to confirm "
+                         "the date is correct."
+            })
+        if expectedDayOfWeek and dueDate:
+            try:
+                _validate_day_of_week(dueDate, expectedDayOfWeek, "dueDate", timeZone)
+            except ToolLogicError as e:
+                return format_response({"error": str(e)})
 
         # Use the builder internally to construct the task dictionary
         task_dict = client.task.builder(
@@ -306,6 +382,24 @@ async def update_task(
     """
     task_id = task_object.id
     logging.info(f"Attempting to update task ID: {task_id}")
+
+    # Day-of-week validation: required when dueDate is being changed
+    if 'dueDate' in task_object.model_fields_set:
+        if 'expectedDayOfWeek' not in task_object.model_fields_set:
+            return format_response({
+                "error": "expectedDayOfWeek is required when dueDate is set. "
+                         "Pass the expected day name (e.g., 'Monday') to confirm "
+                         "the date is correct."
+            })
+        try:
+            _validate_day_of_week(
+                task_object.dueDate,
+                task_object.expectedDayOfWeek,
+                "dueDate",
+                task_object.timeZone,
+            )
+        except ToolLogicError as e:
+            return format_response({"error": str(e)})
 
     try:
         client = TickTickClientSingleton.get_client()
